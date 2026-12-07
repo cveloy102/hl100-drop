@@ -29,6 +29,21 @@ build-options:
     CARGO_HOME: /run/build/hl100-drop/cargo
     CARGO_NET_OFFLINE: 'false'
 modules:
+  # Wayland layer shell: the tray panel under the icon on KDE, sway, Hyprland,
+  # labwc, Wayfire. DROP preloads it itself; without it the full window is used.
+  - name: gtk4-layer-shell
+    buildsystem: meson
+    config-opts:
+      - -Dintrospection=false
+      - -Dvapi=false
+      - -Dsmoke-tests=false
+    cleanup:
+      - /include
+      - /lib/pkgconfig
+    sources:
+      - type: archive
+        url: https://github.com/wmww/gtk4-layer-shell/archive/refs/tags/v1.3.0.tar.gz
+        sha256: 1ebb01ab14e98afd1727f68f64981c37bd23305b1f131f5667c02b94cf593192
   - name: hl100-drop
     buildsystem: simple
     build-options:

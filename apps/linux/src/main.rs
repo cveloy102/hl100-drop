@@ -17,6 +17,7 @@ pub fn in_flatpak() -> bool {
 }
 
 fn main() -> glib::ExitCode {
+    panel::preload_layer_shell();
     // After a self-update the new image waits for the old process to release the
     // single-instance D-Bus name; otherwise it would just hand its arguments over.
     if let Some(pid) = std::env::var("HL100_WAIT_PID")

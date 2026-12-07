@@ -67,6 +67,7 @@ struct Ui {
     /// The tray panel (X11). The same content moves between the two.
     panel: gtk::ApplicationWindow,
     panel_enabled: Cell<bool>,
+    panel_backend: Cell<Option<panel::Backend>>,
     panel_mode: Cell<bool>,
     /// When the panel last closed on its own, to tell a click on the tray icon
     /// that closed it from one that should open it.
@@ -478,6 +479,7 @@ impl Ui {
             window,
             panel,
             panel_enabled: Cell::new(false),
+            panel_backend: Cell::new(None),
             panel_mode: Cell::new(false),
             panel_closed_at: Cell::new(None),
             dialogs: Cell::new(0),
@@ -694,6 +696,7 @@ impl Ui {
         // a file chooser or the tray icon itself takes the click.
         let ui = self.clone();
         self.panel.connect_is_active_notify(move |w| {
+            dbg_panel(&format!("is-active={}", w.is_active()));
             if w.is_active() {
                 return;
             }
@@ -797,8 +800,12 @@ impl Ui {
 
         let (sender, receiver) = async_channel::unbounded();
         *self.tray.borrow_mut() = tray::spawn(sender);
-        self.panel_enabled
-            .set(self.tray.borrow().is_some() && panel::supported());
+        let backend = panel::backend().filter(|_| self.tray.borrow().is_some());
+        self.panel_backend.set(backend);
+        self.panel_enabled.set(backend.is_some());
+        if backend == Some(panel::Backend::LayerShell) {
+            panel::init_layer(&self.panel);
+        }
         let ui = self.clone();
         glib::spawn_future_local(async move {
             while let Ok(event) = receiver.recv().await {
@@ -869,6 +876,11 @@ impl Ui {
 
     /// Left click on the tray icon: open under it, or close.
     fn toggle_panel(self: &Rc<Self>, x: i32, y: i32) {
+        dbg_panel(&format!(
+            "activate {x},{y} visible={} active={}",
+            self.panel.is_visible(),
+            self.panel.is_active()
+        ));
         if !self.panel_enabled.get() {
             self.show_window();
             return;
@@ -886,10 +898,13 @@ impl Ui {
             return;
         }
         let s = self.panel.scale_factor().max(1);
+        let saved = self.st.borrow().settings.panel_anchor;
         let anchor = if x > 0 || y > 0 {
             (x / s, y / s)
         } else {
-            panel::pointer(&self.panel).unwrap_or_else(panel::default_anchor)
+            panel::pointer(&self.panel)
+                .or(saved)
+                .unwrap_or_else(panel::default_anchor)
         };
         {
             let mut st = self.st.borrow_mut();
@@ -905,20 +920,29 @@ impl Ui {
         self.window.set_visible(false);
         self.set_mode(true);
         let scale = ui_scale();
-        let Some((monitor, work)) = panel::monitor_at(anchor) else {
+        let Some((monitor, geometry, work)) = panel::monitor_at(anchor) else {
             self.show_window();
             return;
         };
+        let layer = self.panel_backend.get() == Some(panel::Backend::LayerShell);
+        // Wayland does not say how much the panels take: leave room for one.
+        let reserve = if layer { (64.0 * scale) as i32 } else { 0 };
         let width = ((410.0 * scale) as i32).min(work.w - 2 * panel::GAP);
-        let height = ((700.0 * scale) as i32).min(work.h - 2 * panel::GAP);
+        let height = ((700.0 * scale) as i32).min(work.h - 2 * panel::GAP - reserve);
         self.panel.set_default_size(width, height);
         self.panel.set_size_request(width, height);
-        let pos = panel::placement(anchor, monitor, work, (width, height));
-        self.panel.present();
-        panel::place_and_focus(&self.panel, pos);
+        if layer {
+            panel::place_layer(&self.panel, anchor, &monitor, geometry, width);
+            self.panel.present();
+        } else {
+            let pos = panel::placement(anchor, geometry, work, (width, height));
+            self.panel.present();
+            panel::place_and_focus(&self.panel, pos);
+        }
     }
 
     fn hide_panel(&self) {
+        dbg_panel("hide");
         if self.panel.is_visible() {
             self.panel.set_visible(false);
             self.panel_closed_at.set(Some(Instant::now()));
@@ -2051,6 +2075,12 @@ impl Ui {
         self.panel.destroy();
         self.window.close();
         self.app.quit();
+    }
+}
+
+fn dbg_panel(what: &str) {
+    if std::env::var_os("HL100_DEBUG_PANEL").is_some() {
+        eprintln!("panel: {what}");
     }
 }
 

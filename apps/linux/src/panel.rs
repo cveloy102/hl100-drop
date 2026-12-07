@@ -1,10 +1,13 @@
-//! The tray panel on X11: a borderless window that drops down from the tray
-//! icon, like the menu bar panel on Mac. GTK 4 cannot place windows itself, so
-//! the few X11 calls it needs go through a separate x11rb connection.
-//! Wayland sessions keep the ordinary window (see `supported`).
+//! The tray panel: a borderless window that drops down from the tray icon,
+//! like the menu bar panel on Mac. GTK 4 cannot place windows itself:
+//! - X11: the few calls it needs go through a separate x11rb connection;
+//! - Wayland: a layer-shell surface (KDE, sway, Hyprland, labwc, Wayfire, Xfce
+//!   on Wayland, COSMIC) through gtk4-layer-shell, when it is installed.
+//!
+//! GNOME on Wayland has no layer shell and keeps the ordinary window.
 
-use gtk::{gdk, prelude::*};
-use std::sync::OnceLock;
+use gtk::{gdk, glib::translate::ToGlibPtr, prelude::*};
+use std::{ffi::c_void, os::raw::c_int, sync::OnceLock};
 use x11rb::{
     connection::Connection,
     protocol::xproto::{
@@ -66,8 +69,9 @@ pub fn placement(anchor: (i32, i32), monitor: Rect, work: Rect, size: (i32, i32)
     (x, y)
 }
 
-/// The monitor under `point` and its work area (without panels), logical px.
-pub fn monitor_at(point: (i32, i32)) -> Option<(Rect, Rect)> {
+/// The monitor under `point`, its geometry and work area (without panels),
+/// logical px. Wayland does not tell clients the work area: it is the geometry.
+pub fn monitor_at(point: (i32, i32)) -> Option<(gdk::Monitor, Rect, Rect)> {
     let display = gdk::Display::default()?;
     let monitors = display.monitors();
     let all: Vec<gdk::Monitor> = (0..monitors.n_items())
@@ -83,21 +87,199 @@ pub fn monitor_at(point: (i32, i32)) -> Option<(Rect, Rect)> {
         .map(|m| Rect::from(m.workarea()))
         .filter(|w| w.w > 0 && w.h > 0)
         .unwrap_or(geometry);
-    Some((geometry, work))
+    Some((monitor.clone(), geometry, work))
 }
 
 /// Before the first click: the top right corner of the primary monitor, where
 /// the notification area usually is.
 pub fn default_anchor() -> (i32, i32) {
     monitor_at((0, 0))
-        .map(|(_, work)| (work.x + work.w - 80, work.y))
+        .map(|(_, _, work)| (work.x + work.w - 80, work.y))
         .unwrap_or((0, 0))
 }
 
-/// The panel needs X11 (positioning) and a tray icon to hang from.
-pub fn supported() -> bool {
-    gdk::Display::default().is_some_and(|d| d.is::<gdk_x11::X11Display>()) && x11().is_some()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    X11,
+    LayerShell,
 }
+
+/// How this session can place the panel, if at all.
+pub fn backend() -> Option<Backend> {
+    let display = gdk::Display::default()?;
+    if display.is::<gdk_x11::X11Display>() {
+        return x11().map(|_| Backend::X11);
+    }
+    let layer = layer()?;
+    // SAFETY: plain C call; GTK is initialised (we are past startup).
+    (unsafe { (layer.is_supported)() } != 0).then_some(Backend::LayerShell)
+}
+
+fn is_x11() -> bool {
+    gdk::Display::default().is_some_and(|d| d.is::<gdk_x11::X11Display>())
+}
+
+// ---- Wayland: gtk4-layer-shell ----
+
+const LAYER_LIB: &str = "libgtk4-layer-shell.so.0";
+const LAYER_MARK: &str = "HL100_LAYER_SHELL";
+const PRELOAD_BEFORE: &str = "HL100_PRELOAD_BEFORE";
+
+/// gtk4-layer-shell only works when it is loaded before libwayland-client,
+/// which GTK brings in at process start. So on Wayland DROP restarts itself once
+/// with the library in LD_PRELOAD, if it is installed; otherwise nothing changes
+/// and the full window is used. The variable is dropped right after, so that
+/// programs we start (file manager, a new DROP after an update) do not inherit it.
+pub fn preload_layer_shell() {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os(LAYER_MARK).is_some() {
+        std::env::remove_var(LAYER_MARK);
+        match std::env::var_os(PRELOAD_BEFORE) {
+            Some(before) => std::env::set_var("LD_PRELOAD", before),
+            None => std::env::remove_var("LD_PRELOAD"),
+        }
+        std::env::remove_var(PRELOAD_BEFORE);
+        return;
+    }
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var("GDK_BACKEND").map_or(true, |b| b.starts_with("wayland"));
+    if !wayland {
+        return;
+    }
+    // SAFETY: probing for the file only; it is unloaded right away.
+    if unsafe { libloading::Library::new(LAYER_LIB) }.is_err() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let before = std::env::var_os("LD_PRELOAD").filter(|v| !v.is_empty());
+    let mut preload = std::ffi::OsString::from(LAYER_LIB);
+    if let Some(b) = &before {
+        preload.push(" ");
+        preload.push(b);
+        std::env::set_var(PRELOAD_BEFORE, b);
+    }
+    std::env::set_var("LD_PRELOAD", preload);
+    std::env::set_var(LAYER_MARK, "1");
+    let error = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    // Could not restart: carry on without the panel.
+    eprintln!("DROP: перезапуск с gtk4-layer-shell не удался: {error}");
+    std::env::remove_var(LAYER_MARK);
+    std::env::remove_var(PRELOAD_BEFORE);
+    match before {
+        Some(b) => std::env::set_var("LD_PRELOAD", b),
+        None => std::env::remove_var("LD_PRELOAD"),
+    }
+}
+
+type WindowFn = unsafe extern "C" fn(*mut c_void);
+type WindowIntFn = unsafe extern "C" fn(*mut c_void, c_int);
+type WindowEdgeIntFn = unsafe extern "C" fn(*mut c_void, c_int, c_int);
+
+struct Layer {
+    _lib: libloading::Library,
+    is_supported: unsafe extern "C" fn() -> c_int,
+    init_for_window: WindowFn,
+    set_namespace: unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char),
+    set_layer: WindowIntFn,
+    set_keyboard_mode: WindowIntFn,
+    set_anchor: WindowEdgeIntFn,
+    set_margin: WindowEdgeIntFn,
+    set_monitor: unsafe extern "C" fn(*mut c_void, *mut c_void),
+}
+
+// GtkLayerShellEdge, GtkLayerShellLayer, GtkLayerShellKeyboardMode.
+const EDGE_LEFT: c_int = 0;
+const EDGE_RIGHT: c_int = 1;
+const EDGE_TOP: c_int = 2;
+const EDGE_BOTTOM: c_int = 3;
+const LAYER_TOP: c_int = 2;
+const KEYBOARD_ON_DEMAND: c_int = 2;
+
+/// The library, only if the restart above preloaded it (RTLD_NOLOAD): loading
+/// it any later would not work.
+fn layer() -> Option<&'static Layer> {
+    static L: OnceLock<Option<Layer>> = OnceLock::new();
+    L.get_or_init(|| {
+        const RTLD_NOLOAD: c_int = 0x4;
+        // SAFETY: the symbols are the documented gtk4-layer-shell C API with
+        // these exact signatures; the library stays loaded for the process.
+        unsafe {
+            let lib: libloading::Library = libloading::os::unix::Library::open(
+                Some(LAYER_LIB),
+                libloading::os::unix::RTLD_NOW | RTLD_NOLOAD,
+            )
+            .ok()?
+            .into();
+            Some(Layer {
+                is_supported: *lib.get(b"gtk_layer_is_supported\0").ok()?,
+                init_for_window: *lib.get(b"gtk_layer_init_for_window\0").ok()?,
+                set_namespace: *lib.get(b"gtk_layer_set_namespace\0").ok()?,
+                set_layer: *lib.get(b"gtk_layer_set_layer\0").ok()?,
+                set_keyboard_mode: *lib.get(b"gtk_layer_set_keyboard_mode\0").ok()?,
+                set_anchor: *lib.get(b"gtk_layer_set_anchor\0").ok()?,
+                set_margin: *lib.get(b"gtk_layer_set_margin\0").ok()?,
+                set_monitor: *lib.get(b"gtk_layer_set_monitor\0").ok()?,
+                _lib: lib,
+            })
+        }
+    })
+    .as_ref()
+}
+
+fn window_ptr(window: &impl IsA<gtk::Window>) -> *mut c_void {
+    let ptr: *mut gtk::ffi::GtkWindow = window.as_ref().to_glib_none().0;
+    ptr.cast()
+}
+
+/// Make the (not yet realized) window a layer surface: above normal windows,
+/// keyboard focus when it is clicked or opened.
+pub fn init_layer(window: &impl IsA<gtk::Window>) {
+    let Some(l) = layer() else { return };
+    let w = window_ptr(window);
+    // SAFETY: valid GtkWindow, called before its first realize.
+    unsafe {
+        (l.init_for_window)(w);
+        (l.set_namespace)(w, c"hl100-drop".as_ptr());
+        (l.set_layer)(w, LAYER_TOP);
+        (l.set_keyboard_mode)(w, KEYBOARD_ON_DEMAND);
+    }
+}
+
+/// Put the layer surface under (or above) the icon on `monitor`. The compositor
+/// keeps it clear of panels that reserve space, so only the side and the
+/// horizontal offset are ours to choose.
+pub fn place_layer(
+    window: &impl IsA<gtk::Window>,
+    anchor: (i32, i32),
+    monitor: &gdk::Monitor,
+    geometry: Rect,
+    width: i32,
+) {
+    let Some(l) = layer() else { return };
+    let w = window_ptr(window);
+    let top = anchor.1 < geometry.y + geometry.h / 2;
+    let x = (anchor.0 - width / 2).clamp(
+        geometry.x + GAP,
+        (geometry.x + geometry.w - width - GAP).max(geometry.x + GAP),
+    );
+    let m: *mut gdk::ffi::GdkMonitor = monitor.to_glib_none().0;
+    // SAFETY: valid GtkWindow already set up by `init_layer`, valid GdkMonitor.
+    unsafe {
+        (l.set_monitor)(w, m.cast());
+        (l.set_anchor)(w, EDGE_TOP, top as c_int);
+        (l.set_anchor)(w, EDGE_BOTTOM, !top as c_int);
+        (l.set_anchor)(w, EDGE_LEFT, 1);
+        (l.set_anchor)(w, EDGE_RIGHT, 0);
+        (l.set_margin)(w, if top { EDGE_TOP } else { EDGE_BOTTOM }, GAP);
+        (l.set_margin)(w, EDGE_LEFT, x - geometry.x);
+    }
+}
+
+// ---- X11 ----
 
 struct X11 {
     conn: RustConnection,
@@ -149,8 +331,12 @@ fn scale(window: &impl IsA<gtk::Window>) -> i32 {
     window.as_ref().scale_factor().max(1)
 }
 
-/// Pointer position in logical px: on X11 the click that opened us is still there.
+/// Pointer position in logical px: on X11 the click that opened us is still
+/// there. Wayland does not tell clients where the pointer is.
 pub fn pointer(window: &impl IsA<gtk::Window>) -> Option<(i32, i32)> {
+    if !is_x11() {
+        return None;
+    }
     let x = x11()?;
     let reply = x.conn.query_pointer(x.root).ok()?.reply().ok()?;
     let s = scale(window);
@@ -160,6 +346,9 @@ pub fn pointer(window: &impl IsA<gtk::Window>) -> Option<(i32, i32)> {
 /// Called on realize, before the first map: a utility window, kept off the
 /// taskbar and the pager.
 pub fn prepare(window: &impl IsA<gtk::Window>) {
+    if !is_x11() {
+        return;
+    }
     let Some(surface) = window.as_ref().surface() else {
         return;
     };
