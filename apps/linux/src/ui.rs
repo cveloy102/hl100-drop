@@ -948,6 +948,9 @@ impl Ui {
         self.logo.set_content_width(logo);
         self.logo.set_content_height(logo);
         self.connection_tag.set_visible(!panel);
+        // The panel gets focus on open; a selectable label would take it and
+        // show its whole text selected.
+        self.identity.set_selectable(!panel);
         self.drop_hint.set_xalign(if panel { 0.5 } else { 0.0 });
         self.connection
             .set_margin_bottom(if panel { 12 } else { 24 });
