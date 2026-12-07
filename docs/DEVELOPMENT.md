@@ -9,7 +9,7 @@
 | `core` | Rust: обнаружение, TCP, манифест, докачка, C ABI и JNI |
 | `apps/windows` | C# / WPF, трей, drag and drop, обновление |
 | `apps/android` | Kotlin / Compose, SAF, фон, «Поделиться» |
-| `apps/linux` | Rust / GTK 4, трей (StatusNotifierItem), уведомления, .deb и AppImage |
+| `apps/linux` | Rust / GTK 4, трей (StatusNotifierItem) и панель под значком (X11, Wayland layer-shell), уведомления, .deb, AppImage и Flatpak |
 | `apps/macos` | Swift / AppKit, строка меню, Finder, universal DMG |
 | `installer/windows` | Inno Setup, установка для текущего пользователя |
 | `site` | Статический сайт продукта на GitHub Pages |

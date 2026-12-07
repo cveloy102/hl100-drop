@@ -51,7 +51,7 @@ Architecture: $arch
 Maintainer: HL100 <noreply@github.com>
 Installed-Size: $size
 Depends: libc6 (>= $glibc), libgtk-4-1 (>= $gtk)
-Recommends: xdg-desktop-portal-gtk | xdg-desktop-portal
+Recommends: xdg-desktop-portal-gtk | xdg-desktop-portal, libgtk4-layer-shell0
 Section: net
 Priority: optional
 Homepage: https://cveloy102.github.io/hl100-drop/

@@ -104,3 +104,41 @@ window.drop checkbutton check {
 window.drop checkbutton check:checked { background-color: #ef3f3b; border-color: #ef3f3b; }
 window.drop scrollbar { background-color: transparent; border: none; }
 window.drop scrollbar slider { background-color: #3c3c36; border-radius: 0; min-width: 6px; }
+
+/* Tray panel (X11): the same content, compact, as in the Mac menu bar panel. */
+window.drop.compact { border: 1px solid #3c3c36; font-size: 13px; }
+window.drop.compact .brand { font-size: 24px; }
+window.drop.compact .hero { font-size: 20px; }
+window.drop.compact .connection .muted { font-size: 11px; }
+window.drop.compact .peer-name,
+window.drop.compact .transfer-title { font-size: 13px; font-weight: bold; }
+window.drop.compact button { padding: 8px 14px; font-size: 12px; }
+window.drop.compact button.file { padding: 2px 0; font-size: 12px; }
+window.drop.compact .hint { border: 1px dashed #3c3c36; padding: 14px; font-size: 11px; }
+window.drop.compact .transfer { background-color: #181817; padding: 12px; }
+window.drop .card.pick {
+  padding: 12px 14px;
+  background-color: #181817;
+  border: 1px solid #3c3c36;
+  color: #e8e5d9;
+  font-weight: normal;
+}
+window.drop .card.pick:hover { border-color: #55554c; }
+window.drop .card.pick.selected { border-color: #ef3f3b; background-color: #2c1817; }
+window.drop .card.pick.selected .peer-name { color: #ef3f3b; }
+window.drop button.plain {
+  background-color: transparent;
+  color: #99998f;
+  padding: 6px 0;
+  font-size: 11px;
+  font-weight: normal;
+}
+window.drop button.plain.strong { color: #e8e5d9; font-weight: bold; }
+window.drop button.plain.pinned { color: #ef3f3b; }
+window.drop button.plain:hover { color: #ef3f3b; }
+window.drop menubutton.dots > button {
+  background-color: transparent;
+  color: #e8e5d9;
+  padding: 4px 10px;
+  font-size: 18px;
+}
