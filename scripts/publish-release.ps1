@@ -1,4 +1,4 @@
-param([string]$Version = '1.2.0', [switch]$Stable)
+param([string]$Version = '1.3.0', [switch]$Stable)
 . "$PSScriptRoot/environment.ps1"
 $taskRepo = 'cveloy102/hl100-drop'
 $taskFiles = @(

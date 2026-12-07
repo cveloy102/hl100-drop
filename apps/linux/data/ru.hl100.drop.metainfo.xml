@@ -32,6 +32,11 @@
     <binary>hl100-drop</binary>
   </provides>
   <releases>
+    <release version="1.3.0" date="2026-12-08">
+      <description>
+        <p>DROP opens as a panel under its tray icon, like the menu bar panel on Mac: on X11 and on Wayland in KDE Plasma, sway, Hyprland, labwc and Wayfire.</p>
+      </description>
+    </release>
     <release version="1.2.0" date="2026-11-27">
       <description>
         <p>First Linux release.</p>
