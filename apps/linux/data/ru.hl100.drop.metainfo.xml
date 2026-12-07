@@ -15,7 +15,7 @@
       <li>Folders keep their structure, including empty folders</li>
       <li>Direct TCP between devices, no cloud</li>
       <li>Pause, resume and automatic recovery after a lost connection</li>
-      <li>Runs in the background with a tray icon</li>
+      <li>Runs in the background and opens as a panel under its tray icon</li>
     </ul>
     <p>Data on the local network is not encrypted. Use DROP only on networks you trust.</p>
   </description>
