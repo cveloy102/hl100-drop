@@ -4,7 +4,11 @@
 use gtk::cairo;
 
 pub enum TrayEvent {
+    /// Left click; the host's click position in screen pixels, (0, 0) when unknown.
+    Activate(i32, i32),
     Show,
+    Window,
+    Settings,
     Quit,
 }
 
@@ -106,20 +110,25 @@ impl ksni::Tray for DropTray {
             ..Default::default()
         }
     }
-    fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.sender.send_blocking(TrayEvent::Show);
+    fn activate(&mut self, x: i32, y: i32) {
+        let _ = self.sender.send_blocking(TrayEvent::Activate(x, y));
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::StandardItem;
-        vec![
+        let item = |label: &str, event: fn() -> TrayEvent| -> ksni::MenuItem<Self> {
             StandardItem {
-                label: "Открыть DROP".into(),
-                activate: Box::new(|t: &mut Self| {
-                    let _ = t.sender.send_blocking(TrayEvent::Show);
+                label: label.into(),
+                activate: Box::new(move |t: &mut Self| {
+                    let _ = t.sender.send_blocking(event());
                 }),
                 ..Default::default()
             }
-            .into(),
+            .into()
+        };
+        vec![
+            item("Открыть DROP", || TrayEvent::Show),
+            item("Открыть в окне", || TrayEvent::Window),
+            item("Настройки", || TrayEvent::Settings),
             ksni::MenuItem::Separator,
             StandardItem {
                 label: "Выход".into(),

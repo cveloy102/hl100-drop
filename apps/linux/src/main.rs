@@ -1,5 +1,6 @@
 mod autostart;
 mod engine;
+mod panel;
 mod settings;
 mod tray;
 mod ui;

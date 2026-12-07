@@ -1,6 +1,7 @@
 use crate::{
     autostart,
     engine::{self, bytes, eta, Peer},
+    panel,
     settings::{self, Settings},
     tray::{self, TrayEvent},
     updates::{self, Release},
@@ -11,7 +12,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const CSS: &str = include_str!("style.css");
@@ -55,12 +56,38 @@ struct State {
     pending: Vec<String>,
     /// `--send-to`: receiver name and when to give up waiting for it.
     pending_target: Option<(String, std::time::Instant)>,
+    /// Receiver picked in the tray panel (peer id).
+    selected: Option<String>,
 }
 
 struct Ui {
     app: gtk::Application,
+    /// The full window: first run, "Open in window", desktops without a tray panel.
     window: gtk::ApplicationWindow,
+    /// The tray panel (X11). The same content moves between the two.
+    panel: gtk::ApplicationWindow,
+    panel_enabled: Cell<bool>,
+    panel_mode: Cell<bool>,
+    /// When the panel last closed on its own, to tell a click on the tray icon
+    /// that closed it from one that should open it.
+    panel_closed_at: Cell<Option<Instant>>,
+    /// Open file choosers and alerts: the panel must not close under them.
+    dialogs: Cell<u32>,
     frame: gtk::Box,
+    root: gtk::Box,
+    logo: gtk::DrawingArea,
+    menu_button: gtk::MenuButton,
+    connection_tag: gtk::Label,
+    peers_title: gtk::Label,
+    transfers_title: gtk::Label,
+    peers_column: gtk::Box,
+    peers_scroll: gtk::ScrolledWindow,
+    send_row: gtk::Box,
+    send_button: gtk::Button,
+    footer: gtk::Box,
+    footer_info: gtk::Box,
+    footer_panel: gtk::Box,
+    pin_button: gtk::Button,
     pages: gtk::Stack,
     columns: gtk::Box,
     settings_button: gtk::Button,
@@ -179,11 +206,11 @@ pub fn open(app: &gtk::Application, launch: Launch) {
     let configured = ui.st.borrow().settings.configured;
     // A configured background login never shows a window.
     if !login || !configured {
-        ui.window.present();
+        ui.show_default();
     }
     if !launch.files.is_empty() {
         ui.set_pending(launch.files, launch.send_to);
-        ui.window.present();
+        ui.show_default();
     }
     if !ui.initialized.replace(true) {
         glib::spawn_future_local(ui.clone().initialize());
@@ -262,7 +289,8 @@ impl Ui {
         // Header: mark + wordmark, settings on the right.
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         header.set_margin_bottom(22);
-        header.append(&mark(30));
+        let logo = mark(30);
+        header.append(&logo);
         let words = gtk::Box::new(gtk::Orientation::Vertical, 0);
         words.append(&label("DROP", &["brand"]));
         words.append(&label("HL100_", &["muted", "small"]));
@@ -271,6 +299,22 @@ impl Ui {
         let settings_button = button("НАСТРОЙКИ ↗", "secondary");
         settings_button.set_valign(gtk::Align::Center);
         header.append(&settings_button);
+        let menu = gio::Menu::new();
+        menu.append(Some("Открыть в окне"), Some("app.window"));
+        menu.append(Some("Настройки"), Some("app.settings"));
+        let exit = gio::Menu::new();
+        exit.append(Some("Выход"), Some("app.quit"));
+        menu.append_section(None, &exit);
+        // A child instead of a label: a label would bring a dropdown arrow.
+        let menu_button = gtk::MenuButton::builder()
+            .child(&gtk::Label::new(Some("•••")))
+            .menu_model(&menu)
+            .valign(gtk::Align::Center)
+            .tooltip_text("Открыть в окне, настройки, выход")
+            .visible(false)
+            .build();
+        menu_button.add_css_class("dots");
+        header.append(&menu_button);
         root.append(&header);
 
         let update_banner = gtk::Box::new(gtk::Orientation::Horizontal, 16);
@@ -285,8 +329,10 @@ impl Ui {
         root.append(&update_banner);
 
         let connection = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        connection.add_css_class("connection");
         connection.set_margin_bottom(24);
-        connection.append(&label("[ 01 / LOCAL CONNECTION ]", &["accent", "small"]));
+        let connection_tag = label("[ 01 / LOCAL CONNECTION ]", &["accent", "small"]);
+        connection.append(&connection_tag);
         let hero = label("Hello, nearby_", &["hero"]);
         hero.set_margin_top(12);
         hero.set_margin_bottom(8);
@@ -313,7 +359,7 @@ impl Ui {
                 .child(content)
                 .build();
             b.append(&scroll);
-            b
+            (b, t, scroll)
         };
         let peers_content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         peers_content.set_margin_end(12);
@@ -343,6 +389,18 @@ impl Ui {
         );
         drop_hint.set_margin_top(12);
         peers_content.append(&drop_hint);
+        // Tray panel: cards only pick the receiver, one button sends.
+        let send_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        send_row.set_margin_top(10);
+        let send_button = button("ОТПРАВИТЬ →", "primary");
+        send_button.set_hexpand(true);
+        send_button.set_halign(gtk::Align::Fill);
+        let send_folder = button("ПАПКУ", "secondary");
+        send_folder.set_tooltip_text(Some("Отправить папку"));
+        send_row.append(&send_button);
+        send_row.append(&send_folder);
+        send_row.set_visible(false);
+        peers_content.append(&send_row);
 
         let transfers_content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         transfers_content.set_margin_end(12);
@@ -355,8 +413,12 @@ impl Ui {
 
         let columns = gtk::Box::new(gtk::Orientation::Horizontal, 24);
         columns.set_homogeneous(true);
-        columns.append(&column("[ 02 / УСТРОЙСТВА ]", &peers_content));
-        columns.append(&column("[ 03 / ПЕРЕДАЧИ ]", &transfers_content));
+        let (peers_column, peers_title, peers_scroll) =
+            column("[ 02 / УСТРОЙСТВА ]", &peers_content);
+        let (transfers_column, transfers_title, _) =
+            column("[ 03 / ПЕРЕДАЧИ ]", &transfers_content);
+        columns.append(&peers_column);
+        columns.append(&transfers_column);
 
         let settings_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
         settings_page.set_halign(gtk::Align::Start);
@@ -377,20 +439,63 @@ impl Ui {
         let footer = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         footer.add_css_class("footer");
         footer.set_margin_top(24);
+        let footer_info = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        footer_info.set_hexpand(true);
         let tagline = label("DIRECT TRANSMISSION / LOCAL NETWORK", &["muted", "small"]);
         tagline.set_hexpand(true);
-        footer.append(&tagline);
+        footer_info.append(&tagline);
         let version = label(
             &format!("V {} / LINUX", updates::CURRENT),
             &["muted", "small"],
         );
-        footer.append(&version);
+        footer_info.append(&version);
+        footer.append(&footer_info);
+        let footer_panel = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        footer_panel.set_hexpand(true);
+        let pin_button = button("Pin", "plain");
+        pin_button.set_hexpand(true);
+        let received = button("ПОЛУЧЕННЫЕ ФАЙЛЫ ↗", "plain");
+        received.add_css_class("strong");
+        footer_panel.append(&pin_button);
+        footer_panel.append(&received);
+        footer_panel.set_visible(false);
+        footer.append(&footer_panel);
         root.append(&footer);
+
+        let panel = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("DROP")
+            .decorated(false)
+            .resizable(false)
+            .hide_on_close(true)
+            .build();
+        panel.add_css_class("drop");
+        panel.add_css_class("compact");
+        panel.connect_realize(panel::prepare);
 
         let ui = Rc::new(Ui {
             app: app.clone(),
             window,
+            panel,
+            panel_enabled: Cell::new(false),
+            panel_mode: Cell::new(false),
+            panel_closed_at: Cell::new(None),
+            dialogs: Cell::new(0),
             frame,
+            root,
+            logo,
+            menu_button,
+            connection_tag,
+            peers_title,
+            transfers_title,
+            peers_column,
+            peers_scroll,
+            send_row,
+            send_button,
+            footer,
+            footer_info,
+            footer_panel,
+            pin_button,
             pages,
             columns,
             settings_button,
@@ -423,6 +528,44 @@ impl Ui {
                 ui.set_pending(Vec::new(), None);
             }
         });
+        let weak = Rc::downgrade(&ui);
+        ui.send_button.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(peer) = ui.selected_peer() else {
+                return;
+            };
+            if ui.st.borrow().pending.is_empty() {
+                glib::spawn_future_local(ui.clone().pick_files(peer));
+            } else {
+                ui.take_pending_and_send(peer);
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        send_folder.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(peer) = ui.selected_peer() {
+                glib::spawn_future_local(ui.clone().pick_folders(peer));
+            }
+        });
+        let weak = Rc::downgrade(&ui);
+        ui.pin_button.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            let pinned = {
+                let mut st = ui.st.borrow_mut();
+                st.settings.panel_pinned = !st.settings.panel_pinned;
+                let _ = st.settings.save();
+                st.settings.panel_pinned
+            };
+            ui.refresh_pin(pinned);
+        });
+        let weak = Rc::downgrade(&ui);
+        received.connect_clicked(move |_| {
+            let Some(ui) = weak.upgrade() else { return };
+            let folder = ui.st.borrow().settings.folder.clone();
+            ui.open_folder(&folder);
+        });
+        let pinned = ui.st.borrow().settings.panel_pinned;
+        ui.refresh_pin(pinned);
         ui
     }
 
@@ -540,8 +683,43 @@ impl Ui {
 
         // Narrow windows stack the two columns.
         let ui = self.clone();
-        self.window
-            .connect_default_width_notify(move |w| ui.relayout(w.default_width()));
+        self.window.connect_default_width_notify(move |w| {
+            if !ui.panel_mode.get() {
+                ui.relayout(w.default_width())
+            }
+        });
+
+        // The panel closes like a menu: a click elsewhere or Esc, unless pinned.
+        // The check waits a moment: focus moves around briefly when a menu,
+        // a file chooser or the tray icon itself takes the click.
+        let ui = self.clone();
+        self.panel.connect_is_active_notify(move |w| {
+            if w.is_active() {
+                return;
+            }
+            let ui = ui.clone();
+            glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                let st_pinned = ui.st.borrow().settings.panel_pinned;
+                if ui.panel.is_visible()
+                    && !ui.panel.is_active()
+                    && !st_pinned
+                    && ui.dialogs.get() == 0
+                    && !ui.menu_button.is_active()
+                {
+                    ui.hide_panel();
+                }
+            });
+        });
+        let keys = gtk::EventControllerKey::new();
+        let ui = self.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape && !ui.st.borrow().settings.panel_pinned {
+                ui.hide_panel();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        self.panel.add_controller(keys);
 
         // Window-wide drop: with a single receiver there is no need to aim.
         let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
@@ -553,7 +731,10 @@ impl Ui {
             ui.frame.add_css_class("frame-target");
             ui.drop_hint.add_css_class("target");
             let peers = ui.st.borrow().peers.clone();
-            ui.drop_hint.set_text(&if peers.len() == 1 {
+            let selected = ui.selected_peer().filter(|_| ui.panel_mode.get());
+            ui.drop_hint.set_text(&if let Some(peer) = selected {
+                format!("Отпусти файлы → {}", peer.name)
+            } else if peers.len() == 1 {
                 format!("Отпусти файлы → {}", peers[0].name)
             } else {
                 "Отпусти файлы на карточку получателя →".into()
@@ -570,7 +751,11 @@ impl Ui {
             }
             let paths = file_paths(value);
             let peers = ui.st.borrow().peers.clone();
-            if peers.len() == 1 {
+            if ui.panel_mode.get() {
+                if let Some(peer) = ui.selected_peer() {
+                    glib::spawn_future_local(ui.clone().send(peer, paths));
+                }
+            } else if peers.len() == 1 {
                 glib::spawn_future_local(ui.clone().send(peers[0].clone(), paths));
             } else {
                 ui.status
@@ -590,8 +775,16 @@ impl Ui {
         self.app.add_action(&reveal);
         let show = gio::SimpleAction::new("show", None);
         let ui = self.clone();
-        show.connect_activate(move |_, _| ui.window.present());
+        show.connect_activate(move |_, _| ui.show_default());
         self.app.add_action(&show);
+        let window = gio::SimpleAction::new("window", None);
+        let ui = self.clone();
+        window.connect_activate(move |_, _| ui.show_window());
+        self.app.add_action(&window);
+        let settings = gio::SimpleAction::new("settings", None);
+        let ui = self.clone();
+        settings.connect_activate(move |_, _| ui.open_settings());
+        self.app.add_action(&settings);
         let quit = gio::SimpleAction::new("quit", None);
         let ui = self.clone();
         quit.connect_activate(move |_, _| {
@@ -604,11 +797,16 @@ impl Ui {
 
         let (sender, receiver) = async_channel::unbounded();
         *self.tray.borrow_mut() = tray::spawn(sender);
+        self.panel_enabled
+            .set(self.tray.borrow().is_some() && panel::supported());
         let ui = self.clone();
         glib::spawn_future_local(async move {
             while let Ok(event) = receiver.recv().await {
                 match event {
-                    TrayEvent::Show => ui.window.present(),
+                    TrayEvent::Activate(x, y) => ui.toggle_panel(x, y),
+                    TrayEvent::Show => ui.show_default(),
+                    TrayEvent::Window => ui.show_window(),
+                    TrayEvent::Settings => ui.open_settings(),
                     TrayEvent::Quit => ui.clone().quit().await,
                 }
             }
@@ -631,6 +829,256 @@ impl Ui {
         } else {
             gtk::Orientation::Horizontal
         });
+    }
+
+    /// The window that currently holds the content: parent for dialogs.
+    fn host(&self) -> gtk::Window {
+        if self.panel_mode.get() {
+            self.panel.clone().upcast()
+        } else {
+            self.window.clone().upcast()
+        }
+    }
+
+    /// Launch, notification, "Open DROP": the panel when there is one. Setup
+    /// and a missing receive folder need the full window.
+    fn show_default(self: &Rc<Self>) {
+        let ready = self.st.borrow().settings.configured
+            && self.pages.visible_child_name().as_deref() != Some("settings");
+        if self.panel_enabled.get() && (ready || self.panel_mode.get()) {
+            let anchor = self.st.borrow().settings.panel_anchor;
+            self.show_panel(anchor.unwrap_or_else(panel::default_anchor));
+        } else {
+            self.show_window();
+        }
+    }
+
+    fn show_window(self: &Rc<Self>) {
+        self.panel.set_visible(false);
+        self.set_mode(false);
+        self.window.present();
+    }
+
+    fn open_settings(self: &Rc<Self>) {
+        let configured = self.st.borrow().settings.configured;
+        self.show_default();
+        if configured {
+            self.show_settings(false);
+        }
+    }
+
+    /// Left click on the tray icon: open under it, or close.
+    fn toggle_panel(self: &Rc<Self>, x: i32, y: i32) {
+        if !self.panel_enabled.get() {
+            self.show_window();
+            return;
+        }
+        if self.panel.is_visible() {
+            self.hide_panel();
+            return;
+        }
+        // This very click deactivated the panel and closed it a moment ago.
+        if self
+            .panel_closed_at
+            .get()
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+        {
+            return;
+        }
+        let s = self.panel.scale_factor().max(1);
+        let anchor = if x > 0 || y > 0 {
+            (x / s, y / s)
+        } else {
+            panel::pointer(&self.panel).unwrap_or_else(panel::default_anchor)
+        };
+        {
+            let mut st = self.st.borrow_mut();
+            if st.settings.panel_anchor != Some(anchor) {
+                st.settings.panel_anchor = Some(anchor);
+                let _ = st.settings.save();
+            }
+        }
+        self.show_panel(anchor);
+    }
+
+    fn show_panel(self: &Rc<Self>, anchor: (i32, i32)) {
+        self.window.set_visible(false);
+        self.set_mode(true);
+        let scale = ui_scale();
+        let Some((monitor, work)) = panel::monitor_at(anchor) else {
+            self.show_window();
+            return;
+        };
+        let width = ((410.0 * scale) as i32).min(work.w - 2 * panel::GAP);
+        let height = ((700.0 * scale) as i32).min(work.h - 2 * panel::GAP);
+        self.panel.set_default_size(width, height);
+        self.panel.set_size_request(width, height);
+        let pos = panel::placement(anchor, monitor, work, (width, height));
+        self.panel.present();
+        panel::place_and_focus(&self.panel, pos);
+    }
+
+    fn hide_panel(&self) {
+        if self.panel.is_visible() {
+            self.panel.set_visible(false);
+            self.panel_closed_at.set(Some(Instant::now()));
+        }
+    }
+
+    /// Move the content between the panel and the window and restyle it.
+    fn set_mode(self: &Rc<Self>, panel: bool) {
+        if self.panel_mode.get() == panel && self.frame.parent().is_some() {
+            return;
+        }
+        self.panel_mode.set(panel);
+        let (from, to): (gtk::Window, gtk::Window) = if panel {
+            (self.window.clone().upcast(), self.panel.clone().upcast())
+        } else {
+            (self.panel.clone().upcast(), self.window.clone().upcast())
+        };
+        from.set_child(None::<&gtk::Widget>);
+        to.set_child(Some(&self.frame));
+
+        let margin = |m: i32| if panel { m * 2 / 3 } else { m };
+        self.root.set_margin_top(margin(28));
+        self.root.set_margin_bottom(if panel { 12 } else { 20 });
+        self.root.set_margin_start(margin(32));
+        self.root.set_margin_end(margin(32));
+        let logo = (if panel { 22.0 } else { 30.0 } * ui_scale()) as i32;
+        self.logo.set_content_width(logo);
+        self.logo.set_content_height(logo);
+        self.connection_tag.set_visible(!panel);
+        self.drop_hint.set_xalign(if panel { 0.5 } else { 0.0 });
+        self.connection
+            .set_margin_bottom(if panel { 12 } else { 24 });
+        self.footer.set_margin_top(if panel { 12 } else { 24 });
+        self.footer_info.set_visible(!panel);
+        self.footer_panel.set_visible(panel);
+        self.transfer_list.set_spacing(if panel { 8 } else { 24 });
+        for (title, window_text, panel_text) in [
+            (
+                &self.peers_title,
+                "[ 02 / УСТРОЙСТВА ]",
+                "РЯДОМ / УСТРОЙСТВА",
+            ),
+            (&self.transfers_title, "[ 03 / ПЕРЕДАЧИ ]", "ПЕРЕДАЧИ"),
+        ] {
+            title.set_text(if panel { panel_text } else { window_text });
+            title.set_margin_bottom(if panel { 8 } else { 16 });
+            if panel {
+                title.add_css_class("accent");
+                title.add_css_class("small");
+            } else {
+                title.remove_css_class("accent");
+                title.remove_css_class("small");
+            }
+        }
+        // Panel: devices take what they need, transfers the rest.
+        self.columns.set_homogeneous(!panel);
+        self.peers_column.set_vexpand(!panel);
+        self.peers_scroll.set_vexpand(!panel);
+        self.peers_scroll.set_propagate_natural_height(panel);
+        self.peers_scroll.set_max_content_height(if panel {
+            (300.0 * ui_scale()) as i32
+        } else {
+            -1
+        });
+        if panel {
+            self.columns.set_orientation(gtk::Orientation::Vertical);
+        } else {
+            self.relayout(self.window.default_width());
+        }
+        self.refresh_header();
+        self.reset_drop();
+        self.draw_peers();
+    }
+
+    /// Window: a settings button. Panel: the ••• menu, and Back while in settings.
+    fn refresh_header(&self) {
+        let panel = self.panel_mode.get();
+        let in_settings = self.pages.visible_child_name().as_deref() == Some("settings");
+        self.menu_button.set_visible(panel && !in_settings);
+        self.settings_button.set_visible(!panel || in_settings);
+    }
+
+    fn refresh_pin(&self, pinned: bool) {
+        self.pin_button.set_label(if pinned {
+            "Закреплено"
+        } else {
+            "Pin"
+        });
+        self.pin_button.set_tooltip_text(Some(if pinned {
+            "Закреплено: закрыть повторным нажатием на значок DROP"
+        } else {
+            "Закрепить панель. Сейчас она закрывается по клику снаружи"
+        }));
+        if pinned {
+            self.pin_button.add_css_class("pinned");
+        } else {
+            self.pin_button.remove_css_class("pinned");
+        }
+    }
+
+    fn open_folder(&self, folder: &str) {
+        let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(folder)));
+        let status = self.status.clone();
+        launcher.launch(Some(&self.host()), gio::Cancellable::NONE, move |r| {
+            if let Err(e) = r {
+                status.set_text(&format!("Не удалось открыть папку: {e}"));
+            }
+        });
+    }
+
+    fn selected_peer(&self) -> Option<Peer> {
+        let st = self.st.borrow();
+        st.selected
+            .as_ref()
+            .and_then(|id| st.peers.iter().find(|p| &p.id == id))
+            .or(st.peers.first())
+            .cloned()
+    }
+
+    /// Runs a file chooser or an alert with the panel held open.
+    async fn holding<T>(&self, future: impl std::future::Future<Output = T>) -> T {
+        self.dialogs.set(self.dialogs.get() + 1);
+        let result = future.await;
+        self.dialogs.set(self.dialogs.get().saturating_sub(1));
+        result
+    }
+
+    async fn pick_files(self: Rc<Self>, peer: Peer) {
+        let dialog = gtk::FileDialog::builder()
+            .title(format!("Отправить → {}", peer.name))
+            .accept_label("Отправить")
+            .modal(true)
+            .build();
+        let host = self.host();
+        if let Ok(model) = self.holding(dialog.open_multiple_future(Some(&host))).await {
+            self.clone().send(peer, list_paths(&model)).await;
+        }
+    }
+
+    async fn pick_folders(self: Rc<Self>, peer: Peer) {
+        let dialog = gtk::FileDialog::builder()
+            .title(format!("Отправить папку → {}", peer.name))
+            .accept_label("Отправить")
+            .modal(true)
+            .build();
+        let host = self.host();
+        if let Ok(model) = self
+            .holding(dialog.select_multiple_folders_future(Some(&host)))
+            .await
+        {
+            self.clone().send(peer, list_paths(&model)).await;
+        }
+    }
+
+    fn drop_hint_text(&self) -> &'static str {
+        if self.panel_mode.get() {
+            "Перетащи файлы или папки сюда"
+        } else {
+            "Перетащи файлы или папки\nна карточку получателя →"
+        }
     }
 
     fn tell_background(&self) {
@@ -660,8 +1108,7 @@ impl Ui {
     fn reset_drop(&self) {
         self.frame.remove_css_class("frame-target");
         self.drop_hint.remove_css_class("target");
-        self.drop_hint
-            .set_text("Перетащи файлы или папки\nна карточку получателя →");
+        self.drop_hint.set_text(self.drop_hint_text());
         let mut child = self.peer_list.first_child();
         while let Some(c) = child {
             c.remove_css_class("target");
@@ -683,7 +1130,7 @@ impl Ui {
                     "Папка приёма недоступна: {e}. Выберите другую и сохраните."
                 ));
             }
-            self.window.present();
+            self.show_window();
             return;
         }
         let _ = self.clone().start(&settings.name, &settings.folder).await;
@@ -775,69 +1222,90 @@ impl Ui {
         while let Some(child) = self.peer_list.first_child() {
             self.peer_list.remove(&child);
         }
+        let panel = self.panel_mode.get();
         let peers = self.st.borrow().peers.clone();
+        let has_pending = !self.st.borrow().pending.is_empty();
         self.empty_peers.set_visible(peers.is_empty());
-        for peer in peers {
-            let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            card.add_css_class("card");
-            card.append(&label(&peer.name, &["peer-name"]));
-            let meta = label(
-                &format!("{} / {}", peer.platform.to_uppercase(), peer.address),
-                &["muted"],
-            );
-            meta.set_margin_top(8);
-            meta.set_margin_bottom(12);
-            card.append(&meta);
-            let actions = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            let has_pending = !self.st.borrow().pending.is_empty();
-            let files = button(
+        let selected = self.selected_peer();
+        self.st.borrow_mut().selected = selected.as_ref().map(|p| p.id.clone());
+        self.send_row.set_visible(panel && selected.is_some());
+        if let Some(peer) = &selected {
+            self.send_button.set_label(&format!(
+                "{} НА {} →",
                 if has_pending {
-                    "ОТПРАВИТЬ СЮДА →"
+                    "ОТПРАВИТЬ ФАЙЛЫ"
                 } else {
-                    "ОТПРАВИТЬ ФАЙЛЫ →"
+                    "ОТПРАВИТЬ"
                 },
-                "primary",
-            );
-            let folder = button("ПАПКУ →", "secondary");
-            actions.append(&files);
-            actions.append(&folder);
-            card.append(&actions);
-
-            let (ui, p) = (self.clone(), peer.clone());
-            files.connect_clicked(move |_| {
-                let (ui, p) = (ui.clone(), p.clone());
-                if !ui.st.borrow().pending.is_empty() {
-                    ui.take_pending_and_send(p);
-                    return;
+                peer.name
+            ));
+        }
+        for peer in peers {
+            let meta_text = format!("{} / {}", peer.platform.to_uppercase(), peer.address);
+            let card: gtk::Widget = if panel {
+                // Panel: the card picks the receiver.
+                let on = selected.as_ref().is_some_and(|s| s.id == peer.id);
+                let inner = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                inner.append(&label(
+                    &if on {
+                        format!("{} ↗", peer.name)
+                    } else {
+                        peer.name.clone()
+                    },
+                    &["peer-name"],
+                ));
+                let meta = label(&meta_text, &["muted", "small"]);
+                meta.set_margin_top(6);
+                inner.append(&meta);
+                let pick = gtk::Button::new();
+                pick.set_child(Some(&inner));
+                pick.add_css_class("card");
+                pick.add_css_class("pick");
+                if on {
+                    pick.add_css_class("selected");
                 }
-                glib::spawn_future_local(async move {
-                    let dialog = gtk::FileDialog::builder()
-                        .title(format!("Отправить → {}", p.name))
-                        .accept_label("Отправить")
-                        .modal(true)
-                        .build();
-                    if let Ok(model) = dialog.open_multiple_future(Some(&ui.window)).await {
-                        ui.clone().send(p, list_paths(&model)).await;
+                let (ui, id) = (self.clone(), peer.id.clone());
+                pick.connect_clicked(move |_| {
+                    ui.st.borrow_mut().selected = Some(id.clone());
+                    ui.draw_peers();
+                });
+                pick.upcast()
+            } else {
+                let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                card.add_css_class("card");
+                card.append(&label(&peer.name, &["peer-name"]));
+                let meta = label(&meta_text, &["muted"]);
+                meta.set_margin_top(8);
+                meta.set_margin_bottom(12);
+                card.append(&meta);
+                let actions = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                let files = button(
+                    if has_pending {
+                        "ОТПРАВИТЬ СЮДА →"
+                    } else {
+                        "ОТПРАВИТЬ ФАЙЛЫ →"
+                    },
+                    "primary",
+                );
+                let folder = button("ПАПКУ →", "secondary");
+                actions.append(&files);
+                actions.append(&folder);
+                card.append(&actions);
+
+                let (ui, p) = (self.clone(), peer.clone());
+                files.connect_clicked(move |_| {
+                    if ui.st.borrow().pending.is_empty() {
+                        glib::spawn_future_local(ui.clone().pick_files(p.clone()));
+                    } else {
+                        ui.take_pending_and_send(p.clone());
                     }
                 });
-            });
-            let (ui, p) = (self.clone(), peer.clone());
-            folder.connect_clicked(move |_| {
-                let (ui, p) = (ui.clone(), p.clone());
-                glib::spawn_future_local(async move {
-                    let dialog = gtk::FileDialog::builder()
-                        .title(format!("Отправить папку → {}", p.name))
-                        .accept_label("Отправить")
-                        .modal(true)
-                        .build();
-                    if let Ok(model) = dialog
-                        .select_multiple_folders_future(Some(&ui.window))
-                        .await
-                    {
-                        ui.clone().send(p, list_paths(&model)).await;
-                    }
+                let (ui, p) = (self.clone(), peer.clone());
+                folder.connect_clicked(move |_| {
+                    glib::spawn_future_local(ui.clone().pick_folders(p.clone()));
                 });
-            });
+                card.upcast()
+            };
 
             let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
             let (ui, c, name) = (self.clone(), card.clone(), peer.name.clone());
@@ -892,7 +1360,7 @@ impl Ui {
         let launcher = gtk::FileLauncher::new(Some(&file));
         let status = self.status.clone();
         let parent = file.parent();
-        launcher.open_containing_folder(Some(&self.window), gio::Cancellable::NONE, move |r| {
+        launcher.open_containing_folder(Some(&self.host()), gio::Cancellable::NONE, move |r| {
             if r.is_err() {
                 // No FileManager1 service and no portal: just open the folder.
                 let uri = parent.map(|p| p.uri().to_string()).unwrap_or_default();
@@ -1032,6 +1500,7 @@ impl Ui {
             .or_else(|| e["files"].as_u64())
             .unwrap_or(0);
         let block = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        block.add_css_class("transfer");
         let title = label(
             &format!(
                 "{} {}",
@@ -1167,6 +1636,7 @@ impl Ui {
         self.pages.set_visible_child_name("main");
         self.connection.set_visible(true);
         self.settings_button.set_label("НАСТРОЙКИ ↗");
+        self.refresh_header();
     }
 
     fn show_settings(self: &Rc<Self>, first: bool) {
@@ -1177,6 +1647,7 @@ impl Ui {
         } else {
             "НАЗАД ←"
         });
+        self.refresh_header();
         let page = &self.settings_page;
         while let Some(child) = page.first_child() {
             page.remove(&child);
@@ -1231,7 +1702,8 @@ impl Ui {
                     .modal(true)
                     .initial_folder(&gio::File::for_path(f.text().as_str()))
                     .build();
-                if let Ok(dir) = dialog.select_folder_future(Some(&ui.window)).await {
+                let host = ui.host();
+                if let Ok(dir) = ui.holding(dialog.select_folder_future(Some(&host))).await {
                     if let Some(path) = dir.path() {
                         f.set_text(&path.to_string_lossy());
                     }
@@ -1425,7 +1897,10 @@ impl Ui {
             .cancel_button(0)
             .default_button(buttons.len() as i32 - 1)
             .build();
-        dialog.choose_future(Some(&self.window)).await.unwrap_or(0)
+        let host = self.host();
+        self.holding(dialog.choose_future(Some(&host)))
+            .await
+            .unwrap_or(0)
     }
 
     async fn install_update(self: Rc<Self>) {
@@ -1441,7 +1916,7 @@ impl Ui {
         if image.is_none() || release.appimage.is_none() {
             // Package-manager installs: hand over to the release page.
             let launcher = gtk::UriLauncher::new(&release.page);
-            launcher.launch(Some(&self.window), gio::Cancellable::NONE, |_| {});
+            launcher.launch(Some(&self.host()), gio::Cancellable::NONE, |_| {});
             self.update_text.set_text(&if crate::in_flatpak() {
                 format!(
                     "Версия {}: скачайте новый файл .flatpak на странице релиза и откройте его",
@@ -1545,7 +2020,7 @@ impl Ui {
             return;
         }
         if busy {
-            self.window.present();
+            self.show_default();
             if self
                 .alert(
                     "Выйти из DROP?",
@@ -1560,6 +2035,7 @@ impl Ui {
         }
         self.st.borrow_mut().exiting = true;
         self.window.set_visible(false);
+        self.panel.set_visible(false);
         self.app.withdraw_notification("received");
         let tray = self.tray.borrow_mut().take();
         if let Some(tray) = tray {
@@ -1569,6 +2045,7 @@ impl Ui {
             gio::spawn_blocking(engine::stop_blocking).await.ok();
         }
         self.hold.borrow_mut().take();
+        self.panel.destroy();
         self.window.close();
         self.app.quit();
     }

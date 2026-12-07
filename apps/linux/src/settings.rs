@@ -11,6 +11,10 @@ pub struct Settings {
     pub configured: bool,
     pub check_updates: bool,
     pub notifications: bool,
+    /// Tray panel stays open on outside clicks (Pin).
+    pub panel_pinned: bool,
+    /// Last tray icon click, logical px: where the panel opens from the app menu.
+    pub panel_anchor: Option<(i32, i32)>,
 }
 
 impl Default for Settings {
@@ -24,6 +28,8 @@ impl Default for Settings {
             configured: false,
             check_updates: true,
             notifications: true,
+            panel_pinned: false,
+            panel_anchor: None,
         }
     }
 }
